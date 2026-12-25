@@ -24,7 +24,7 @@ spec:
     - repoURL: ghcr.io/teststuffstash/charts
       chart: circles
       # stamped by circles scripts/deploy-pin.sh — chart version == appVersion == image tag; never hand-edit
-      targetRevision: 2026.12.25-gbc39aa513c3e
+      targetRevision: 2026.12.25-g96b151476f77
       helm:
         valueFiles:
           - $values/values/circles.yaml
