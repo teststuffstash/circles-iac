@@ -15,7 +15,8 @@ spec explicitly defers "next door": deploy-time mechanism, exposure, credentials
 
 ### ADR-001 — The deploy seam: an in-cluster bake CronJob publishes a real person's page to a volume the page pod serves
 **Status:** Accepted (2026-09-05). **Input source superseded by ADR-003** (2026-11-14): the
-CronJob no longer clones the notes repo; everything else below stands. Ratifies circles ⚖-R1 (`specs/process/phases.md`
+CronJob no longer clones the notes repo; everything else below stands. ADR-005 (Proposed) would
+supersede the output side (the PVC). Ratifies circles ⚖-R1 (`specs/process/phases.md`
 §CIR-PROC-DEPLOY-SEAM), which recommends this shape and defers the decision here.
 **Decision:** real content enters at deploy time through **three chart values and two secrets**:
 the circles chart grows a `content.mode: image|volume` seam (a PVC mounted read-only over the
@@ -97,3 +98,23 @@ change re-enrolls. Removing the gate = delete `apps/circles-auth.yaml` + `circle
 `httproute-page.yaml` back at `circles-page`. The first-run admin signup is closed at the gateway
 and by a network policy, never by sync order; the seed is its own Application, so its failures
 cannot stall circles-infra.
+
+### ADR-005 — The page survives a node drain: the bake publishes to a bucket, two page pods serve local copies
+**Status:** Proposed (2026-12-25). Would supersede ADR-001's output side only (the RWO PVC and the
+page pod's mount); the nightly bake, the values seam and ADR-002/003/004 stand.
+**Decision:** a new `content.mode: bucket`. The bake uploads `data.json` + `index.html` to a private
+Garage bucket `circles-page-content`; each page pod copies them to an `emptyDir` (an init container,
+then a sidecar every 60 s) and nginx serves only that copy. The page and oauth2-proxy each run two
+replicas spread across nodes, with a PodDisruptionBudget. Bucket and keys come from
+`repos[].provision` (homelab ADR-169). Design and rollout: [`deploy-seam.md`](deploy-seam.md) §ADR-005.
+**Considered:** staying on the PVC — deploys roll cleanly since circles#160 pins the new pod to the
+old one's node, but a drain is an outage while the volume moves, and RWO rules out a second node;
+Garage's web endpoint behind the gateway (the specs-site shape) — it has no login, so it bypasses the
+ADR-004 gate; an S3 CSI mount or an nginx proxy to S3 — either makes a Garage outage a page outage,
+and the platform has no such driver; a Secret written by the bake — 1 MiB cap (circles#35 adds detail
+pages) and Kubernetes API access for the bake; RWX — not offered by the platform.
+**Consequences:** the bucket holds the last good page, which answers ADR-001's objection to an
+`emptyDir`. The browser still sees one origin. New dependency: a page pod cannot START while Garage is
+down; running pods keep serving. Real content now also rests in a second private bucket. Still a gap:
+Pocket ID (SQLite, RWO) stays single, so draining its node pauses new logins; existing sessions live
+in oauth2-proxy's cookie and carry on.

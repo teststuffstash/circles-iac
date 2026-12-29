@@ -106,8 +106,52 @@ kubernetes.io/hostname` (RWO volume, one node), the ESO Secret mounted read-only
   helm-unittest case asserting the bake container has no `env` referencing the Secret.
 - **Longhorn RWO + podAffinity** is the one operational coupling: if the page pod moves nodes
   while a bake runs, the job fails (volume attached elsewhere) and retries on the next schedule —
-  acceptable for a nightly; the stale banner (`stale_after_hours: 36`) is the belt.
+  acceptable for a nightly; the stale banner (`stale_after_hours: 36`) is the belt. Since
+  circles#160 the page's own rollout carries the same affinity, so a deploy stays on the node.
 - **The kind gate does not exercise `content.mode: volume`** — a second `helm upgrade` with
   `content.mode=volume` + a one-shot Job from the CronJob template inside `test-system.sh`
   would evidence `#real-content-enters-at-deploy-time` in the system tier. Deferred until the
   chart chunk lands; tracked on circles #33.
+
+## ADR-005 (Proposed) — the output side without a volume
+
+Nothing here is built yet; the sections above describe what runs today.
+
+```
+CronJob circles-page-bake
+  init 1: S3 copy circles-source → /src        (reader key, as today)
+  init 2: python -m bake … --out /content      (emptyDir; holds NO S3 key — it runs `command:` scripts)
+  main:   upload data.json, then index.html    (writer key)
+      ▼
+Garage bucket circles-page-content  (private, no website, no route)
+      ▼  reader key
+Deployment circles-page, 2 replicas
+  init:    copy → emptyDir; fails unless index.html arrived
+  sidecar: the same copy every 60 s
+  nginx:   serves the emptyDir, read-only
+```
+
+- **A failed bake uploads nothing**: the upload is the main container, so it runs only after the bake
+  succeeds (`#failed-bake-keeps-last-good`).
+- **No release pointer needed.** An S3 PUT is atomic per object and `index.html` inlines its data, so
+  the guarantee matches today's two renames. The copy into the `emptyDir` must also be atomic per file
+  (rclone's temp-file + rename; confirm it for the image's version). Detail pages (circles#35) reopen this.
+- **Never the fixture.** The `emptyDir` hides the image's docroot, and the init container blocks an
+  empty start.
+- **Staleness.** The page's own banner (`stale_after_hours: 36`) covers a dead bake or a dead sidecar.
+  An alert like homelab's `LivePagesStale` is a follow-up.
+- **Placement.** `maxSurge: 1` / `maxUnavailable: 0`, spread by hostname, PDB `minAvailable: 1` for both
+  Deployments. The PDB must arrive with the second replica: on one replica it blocks every drain.
+- **oauth2-proxy** can run two replicas as configured: sessions are in the cookie (no session store),
+  the cookie secret is shared, and OIDC discovery is skipped.
+
+Rollout, each step independently green:
+
+1. **this repo** — the `provision` entry (bucket with `maxSizeMi`, a writer and a reader key);
+   oauth2-proxy to two replicas + PDB.
+2. **circles chart** — `content.mode: bucket`, schema, helm-unittest cases; `image` and `volume` unchanged.
+3. **this repo** — flip the overlay. The bake and the page switch together, so the new page pods wait
+   in init until a bake has filled the bucket: run one by hand straight after the flip. The old pod
+   serves meanwhile, provided the PVC outlives the flip (the chart must keep rendering it until step 4).
+4. **Verify, then remove** — evict one page pod and one oauth2-proxy pod while requesting the page in a
+   loop; then drop the PVC and `volume` mode. The PVC holds only derived content.
